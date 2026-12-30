@@ -1,25 +1,79 @@
 name: Daily Post
-
 on:
-  workflow_dispatch:  # Дозволяє запускати вручну кнопкою
+  # Start 7 minutes early. Each mode waits for its Kyiv slot and accepts up to 45 minutes of delay.
+  schedule:
+    - cron: '38 7 * * *'
+      timezone: Europe/Kyiv
+    - cron: '1 8 * * *'
+      timezone: Europe/Kyiv
+    - cron: '4 11 * * *'
+      timezone: Europe/Kyiv
+    - cron: '6 13 * * *'
+      timezone: Europe/Kyiv
+    - cron: '53 15 * * 0,1,2,5,6'
+      timezone: Europe/Kyiv
+    - cron: '13 20 * * *'
+      timezone: Europe/Kyiv
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Preview only
+        type: choice
+        required: true
+        options: [fuel, morning, steps, advice, photo_advice, evening]
+
+permissions:
+  contents: write
+concurrency:
+  group: daily-post-${{ github.event_name }}
+  cancel-in-progress: false
 
 jobs:
-  build:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || vars.PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 16
+    env:
+      PYTHONUTF8: '1'
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v2
-
-      - name: Set up Python
-        uses: actions/setup-python@v2
+      - uses: actions/checkout@v6
         with:
-          python-version: '3.11'
-
-      - name: Install dependencies
-        run: pip install requests pytz
-
-      - name: Run bot
+          ref: main
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Set slot
+        env:
+          CRON: ${{ github.event.schedule }}
+          PREVIEW: ${{ inputs.mode }}
+        run: |
+          case "$CRON" in
+            '38 7 '* ) mode=fuel ;;
+            '1 8 '* ) mode=morning ;;
+            '4 11 '* ) mode=steps ;;
+            '6 13 '* ) mode=advice ;;
+            '53 15 '* ) mode=photo_advice ;;
+            '13 20 '* ) mode=evening ;;
+            '' ) mode="$PREVIEW" ;;
+            * ) exit 1 ;;
+          esac
+          echo "MODE=$mode" >> "$GITHUB_ENV"
+      - if: env.MODE == 'fuel'
+        run: python -m playwright install --with-deps chromium
+      - name: Preview
+        if: github.event_name == 'workflow_dispatch'
+        run: python main.py --mode "$MODE" --dry-run
+      - name: Scheduled delivery
+        if: github.event_name == 'schedule'
         env:
           TELEGRAM_TOKEN: ${{ secrets.TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python main.py
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          VIBER_TOKEN: ${{ secrets.VIBER_TOKEN }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git pull --rebase origin main
+          python main.py --mode "$MODE" --scheduled --persist-git

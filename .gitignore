@@ -1,0 +1,9 @@
+tmp/
+__pycache__/
+.env
+.env.*
+!.env.example
+backups/
+my-daily-bot-local-archive/
+state/*.tmp
+state/*.lock

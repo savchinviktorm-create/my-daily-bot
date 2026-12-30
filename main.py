@@ -1,4 +1,8 @@
-import requests
+import calendar
+import transport as http
+from html import escape
+from pathlib import Path
+from PIL import Image
 import random
 import datetime
 import os
@@ -9,10 +13,8 @@ import json
 from urllib.parse import quote
 
 # --- НАЛАШТУВАННЯ ---
-TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "583e99233cb332aaf8ab0ded7a92dde7")
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "8779933996:AAFtTmrPZ3qME5WV3ZRf7rfOHKzxbCsmSFY")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "653398188")
-VIBER_TOKEN = os.environ.get("VIBER_TOKEN", "564974a12af0ed30-dbbbbb3694b529d4-5a27e9e2272c8279")  # Твій токен додано сюди
+TMDB_API_KEY = os.getenv("TMDB_API_KEY")
+VIBER_TOKEN = os.getenv("VIBER_TOKEN")
 MINI_APP_URL = os.environ.get("MINI_APP_URL", "https://t.me/ProstirKorBot/shchaslyvyi")  # Вкажіть тут посилання на ваш Mini App
 
 try:
@@ -70,14 +72,14 @@ def check_viber_media(photo_url):
 
     for attempt in range(3):
         try:
-            check = requests.head(photo_url, timeout=10, allow_redirects=True)
+            check = http.head(photo_url, timeout=10, allow_redirects=True)
             if check.status_code == 200:
                 return True
         except Exception:
             pass
 
         try:
-            check = requests.get(photo_url, timeout=15, stream=True)
+            check = http.get(photo_url, timeout=15, stream=True)
             status_ok = check.status_code == 200
             check.close()
             if status_ok:
@@ -89,26 +91,6 @@ def check_viber_media(photo_url):
 
     return False
 
-def send_telegram(text, photo_path=None, reply_markup=None):
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/send{'Photo' if photo_path else 'Message'}"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "caption" if photo_path else "text": text,
-        "parse_mode": "HTML"
-    }
-
-    if photo_path and os.path.exists(photo_path):
-        if reply_markup:
-            payload["reply_markup"] = json.dumps(reply_markup)
-        with open(photo_path, 'rb') as photo:
-            return requests.post(url, data=payload, files={"photo": photo}).json()
-
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
-
-    return requests.post(url, json=payload).json()
-
-# --- ФУНКЦІЯ: Відправка у Viber (ВАРІАНТ 1 + 4: SILENT & SPLIT + FALLBACK) ---
 def send_viber(text, photo_path=None):
     if not VIBER_TOKEN:
         return {"error": "Немає токена"}
@@ -117,20 +99,12 @@ def send_viber(text, photo_path=None):
 
     # 1. Отримуємо інфо
     try:
-        info_res = requests.post(
+        info_res = http.post(
             "https://chatapi.viber.com/pa/get_account_info",
             json={},
             headers=headers,
             timeout=20
         ).json()
-        if not info_res.get("webhook"):
-            wh_payload = {"url": "https://postman-echo.com/post", "event_types": []}
-            requests.post(
-                "https://chatapi.viber.com/pa/set_webhook",
-                json=wh_payload,
-                headers=headers,
-                timeout=20
-            )
     except Exception as e:
         return {"error": f"Помилка інфо: {e}"}
 
@@ -180,7 +154,7 @@ def send_viber(text, photo_path=None):
             "media": photo_url,
             "min_api_version": 7
         }
-        main_res = requests.post(
+        main_res = http.post(
             "https://chatapi.viber.com/pa/post",
             json=payload,
             headers=headers,
@@ -200,7 +174,7 @@ def send_viber(text, photo_path=None):
                 if idx > 0:
                     fallback_payload["silent"] = True
 
-                fallback_res = requests.post(
+                fallback_res = http.post(
                     "https://chatapi.viber.com/pa/post",
                     json=fallback_payload,
                     headers=headers,
@@ -225,7 +199,7 @@ def send_viber(text, photo_path=None):
                     "silent": True,
                     "min_api_version": 7
                 }
-                silent_res = requests.post(
+                silent_res = http.post(
                     "https://chatapi.viber.com/pa/post",
                     json=silent_payload,
                     headers=headers,
@@ -250,7 +224,7 @@ def send_viber(text, photo_path=None):
             if idx > 0:
                 payload["silent"] = True
 
-            res = requests.post(
+            res = http.post(
                 "https://chatapi.viber.com/pa/post",
                 json=payload,
                 headers=headers,
@@ -272,7 +246,7 @@ def send_viber(text, photo_path=None):
 def get_btc_price_text():
     # 1. Основний Binance
     try:
-        btc = requests.get(
+        btc = http.get(
             "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT",
             timeout=5
         ).json()
@@ -283,7 +257,7 @@ def get_btc_price_text():
 
     # 2. Binance market-data only
     try:
-        btc = requests.get(
+        btc = http.get(
             "https://data-api.binance.vision/api/v3/ticker/price?symbol=BTCUSDT",
             timeout=5
         ).json()
@@ -294,7 +268,7 @@ def get_btc_price_text():
 
     # 3. Запасний варіант — Bybit
     try:
-        btc = requests.get(
+        btc = http.get(
             "https://api.bybit.com/v5/market/tickers?category=spot&symbol=BTCUSDT",
             timeout=5
         ).json()
@@ -311,7 +285,7 @@ def get_currency_logic():
     
     # 1. НБУ (Нацбанк)
     try:
-        nbu = requests.get("https://bank.gov.ua/NBUStatService/v1/statdirectory/exchange?json", timeout=5).json()
+        nbu = http.get("https://bank.gov.ua/NBUStatService/v1/statdirectory/exchange?json", timeout=5).json()
         usd_nbu = next(i for i in nbu if i['cc'] == 'USD')
         eur_nbu = next(i for i in nbu if i['cc'] == 'EUR')
         res += f"🇺🇦 <b>НБУ:</b>\n└ USD: {usd_nbu['rate']:.2f} | EUR: {eur_nbu['rate']:.2f}\n"
@@ -320,11 +294,11 @@ def get_currency_logic():
 
     # 2. ПриватБанк та Монобанк
     try:
-        p = requests.get("https://api.privatbank.ua/p24api/pubinfo?exchange&json&coursid=11", timeout=5).json()
+        p = http.get("https://api.privatbank.ua/p24api/pubinfo?exchange&json&coursid=11", timeout=5).json()
         usd_p = next(i for i in p if i['ccy'] == 'USD')
         eur_p = next(i for i in p if i['ccy'] == 'EUR')
 
-        m = requests.get("https://api.monobank.ua/bank/currency", timeout=5).json()
+        m = http.get("https://api.monobank.ua/bank/currency", timeout=5).json()
         usd_m = next(i for i in m if i['currencyCodeA'] == 840 and i['currencyCodeB'] == 980)
         eur_m = next(i for i in m if i['currencyCodeA'] == 978 and i['currencyCodeB'] == 980)
 
@@ -345,12 +319,16 @@ def get_data_by_date(filename):
     if not os.path.exists(path):
         return "Файл не знайдено"
     try:
-        today_str = get_now().strftime("%m-%d")
+        today = get_now()
+        today_str = today.strftime("%m-%d")
         with open(path, 'r', encoding='utf-8') as f:
             for line in f:
                 if line.strip().startswith(today_str):
                     content = line.strip()[5:].lstrip(' —-–:.').strip()
-                    return content
+                    # Rare Disease Day falls on the last day of February.
+                    if filename == "Holiday" and today_str == "02-28" and calendar.isleap(today.year):
+                        content = content.removesuffix(", Міжнародний день рідкісних захворювань")
+                    return escape(content)
         return "Дані відсутні"
     except:
         return "Помилка"
@@ -383,15 +361,29 @@ def get_random_image(folder):
     if not os.path.exists(folder):
         return None
     files = [f for f in os.listdir(folder) if f.lower().endswith(('.png', '.jpg', '.jpeg'))]
-    return os.path.join(folder, random.choice(files)) if files else None
+    random.shuffle(files)
+    for name in files:
+        path = os.path.join(folder, name)
+        try:
+            with Image.open(path) as image:
+                if (max(image.size) > 20 * min(image.size) or sum(image.size) > 10000
+                        or os.path.getsize(path) > 10_000_000):
+                    continue
+                image.load()
+                return path
+        except (OSError, ValueError, Image.DecompressionBombError):
+            print("Skipping invalid media", path)
+    return None
 
 def get_movie():
+    if not TMDB_API_KEY:
+        return '🎬 Час для кіно!'
     try:
         page = random.randint(1, 10)
         url = f"https://api.themoviedb.org/3/movie/popular?api_key={TMDB_API_KEY}&language=uk-UA&page={page}"
-        r = requests.get(url, timeout=10).json()
+        r = http.get(url, timeout=10).json()
         m = random.choice(r['results'])
-        return f"🎬 <b>ВЕЧІРНІЙ КІНОЗАЛ</b>\n🎥 <b>{m.get('title')}</b>\n⭐ Рейтинг: {m.get('vote_average')}\n🍿 {m.get('overview')[:200]}..."
+        return f"🎬 <b>ВЕЧІРНІЙ КІНОЗАЛ</b>\n🎥 <b>{escape(m.get('title') or '')}</b>\n⭐ Рейтинг: {m.get('vote_average')}\n🍿 {escape((m.get('overview') or '')[:200])}..."
     except:
         return "🎬 Час для кіно!"
 
@@ -410,7 +402,7 @@ def get_cinema_premieres():
     ]
     try:
         url = f"https://api.themoviedb.org/3/movie/now_playing?api_key={TMDB_API_KEY}&language=uk-UA&region=UA"
-        r = requests.get(url, timeout=10).json()
+        r = http.get(url, timeout=10).json()
         movies = r.get('results', [])[:5]
         if not movies:
             return "🎬 Сьогодні без гучних прем'єр."
@@ -426,8 +418,8 @@ def get_cinema_premieres():
     except:
         return "🎬 Новинки кіно вже чекають на тебе!"
 
-def make_post():
-    now = get_now()
+def make_post(now=None, advice=None):
+    now = now or get_now()
     hour = now.hour
     weekday = now.weekday()
     divider = "✨ ✨ ✨ ✨ ✨"
@@ -584,7 +576,9 @@ def make_post():
     elif 13 <= hour < 16:
         img = None
         # Тепер беремо лише ОДНУ пораду замість 2-3
-        advice = get_random_lines('lifehacks')
+        if advice is None:
+            advice = random.choice(json.loads(Path('content/advices_text.json').read_text('utf8')))['text']
+        advice = escape(advice)
 
         text = f"🧩 <b>ПРОСТО ПРО СКЛАДНЕ:</b>\n\n{advice}\n\n<i>📌 Тисніть на кнопку нижче, щоб отримати пораду саме для вашої ситуації!</i>"
 
@@ -681,14 +675,9 @@ def make_post():
 
     else:
         img = get_random_image("media/day")
-        text = f"{random.choice(intros_advices)}\n└ {get_random_lines('advices')}"
+        text = f"{random.choice(intros_advices)}\n└ {random.choice(json.loads(Path('content/advices_text.json').read_text('utf8')))['text']}"
         return text, img, None
 
 if __name__ == "__main__":
-    content, photo, reply_markup = make_post()
-
-    # Відправляємо в Telegram
-    send_telegram(content, photo, reply_markup)
-
-    # Відправляємо у Viber
-    send_viber(content, photo)
+    from steps import main
+    raise SystemExit(main())
