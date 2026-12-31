@@ -15,7 +15,7 @@ class DeliveryUnknown(RuntimeError):
 
 def request(method, url, **kwargs):
     kwargs.setdefault("timeout", (6, 25))
-    attempts = 4
+    attempts = kwargs.pop("attempts", 4)
     for i in range(attempts):
         delay = 2 ** i
         try:
@@ -73,6 +73,8 @@ def chunks(text):
 
 def plan(text, photo=None, markup=None, html=False):
     text = text.strip()
+    if not text and photo:
+        return [('sendPhoto', {})]
     if not text:
         raise ValueError("Empty Telegram post")
     common = {"parse_mode": "HTML"} if html else {}
@@ -80,7 +82,7 @@ def plan(text, photo=None, markup=None, html=False):
     if photo:
         caption = text if len(text) <= 1024 else text.splitlines()[0]
         if len(caption) > 1024:
-            caption = " ".join(unescape(re.sub("<[^>]+>", "", caption)).split())[:100] + "…"
+            caption = " ".join(unescape(re.sub("<[^>]+>", "", caption)).split())[:100] + "вЂ¦"
             common = {}
         actions.append(("sendPhoto", dict(common, caption=caption)))
         if len(text) <= 1024:

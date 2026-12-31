@@ -1,16 +1,13 @@
 """Fuel quotes from this run only. Evidence is extracted visible page text."""
 from datetime import datetime
 from pathlib import Path
-from html import escape
 import json
 import logging
 import os
 import re
-import sys
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
-from playwright.sync_api import Error as BrowserError, sync_playwright
 
 import transport
 
@@ -34,7 +31,7 @@ def download(url):
     if not allowed(url):
         raise ValueError("Source not allowed")
     try:
-        response = transport.get(url, timeout=(4, 10), allow_redirects=False)
+        response = transport.get(url, timeout=(3, 6), attempts=1, allow_redirects=False)
         return BeautifulSoup(response.content.decode("utf8"), "html.parser")
     except (RuntimeError, UnicodeError) as exc:
         logging.warning("%s: %s", url, exc)
@@ -73,7 +70,7 @@ def fuel_name(label):
             "ГАЗ": "Газ", "LPG": "Газ"}.get(name)
 
 
-def parse_okko(body, rows, last, stamp):
+def parse_okko(body, rows, last, stamp, endpoint=OKKO_API):
     # Preserve verbatim JSON, including the product name and its price in the same object.
     for match in re.finditer(r'\{[^{}]{0,500}"fuel_code"[^{}]{0,500}\}', body):
         evidence = match.group()
@@ -85,46 +82,22 @@ def parse_okko(body, rows, last, stamp):
                  ("ДП", "euro"): "ДП ЄВРО", ("ГАЗ", ""): "ГАЗ"}.get(
                      (item.get("title"), item.get("type")))
         if label:
-            add(rows, last, "ОККО", fuel_name(label), str(item.get("price")), OKKO_API,
+            add(rows, last, "ОККО", fuel_name(label), str(item.get("price")), endpoint,
                 stamp, evidence, body)
-
-
-def browser_options():
-    if sys.platform == "win32" and Path("C:/Program Files/Google/Chrome/Application/chrome.exe").exists():
-        return {"channel": "chrome"}
-    return {}
-
-
-def rendered_okko():
-    # The rendered price board separates hryvnias and kopecks, and uses logos for labels.
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, **browser_options())
-        try:
-            page = browser.new_page(locale="uk-UA", service_workers="block")
-            page.route("**/*", lambda r: r.continue_() if
-                       (urlsplit(r.request.url).hostname or "").endswith(".okko.ua")
-                       and r.request.resource_type not in ("media", "font", "image") else r.abort())
-            with page.expect_response(lambda r: r.url == OKKO_API and r.ok, timeout=18000) as result:
-                page.goto(OFFICIAL[0], wait_until="domcontentloaded", timeout=18000)
-            return result.value.text()
-        finally:
-            browser.close()
 
 
 def official(rows, last, now):
     stamp = now.isoformat(timespec="minutes")
     for brand, url in zip(NETWORKS, OFFICIAL):
         if brand == "ОККО":
-            try:
-                parse_okko(rendered_okko(), rows, last, stamp)
-            except BrowserError:
-                logging.warning("OKKO browser unavailable, trying the official JSON")
-            if sum(k.startswith("ОККО|") for k in rows) < 4:
+            for endpoint in (OKKO_API, OFFICIAL[0]):
                 try:
-                    body = transport.get(OKKO_API, allow_redirects=False, timeout=(4, 10)).content.decode("utf8")
-                    parse_okko(body, rows, last, stamp)
+                    body = transport.get(endpoint, allow_redirects=False, timeout=(3, 6), attempts=2).content.decode("utf8")
+                    parse_okko(body, rows, last, stamp, endpoint)
                 except (RuntimeError, UnicodeError) as exc:
-                    logging.warning("OKKO JSON: %s", exc)
+                    logging.warning("OKKO: %s", exc)
+                if sum(k.startswith("ОККО|") for k in rows) == 4:
+                    break
             print(brand, "official prices:", sum(k.startswith("ОККО|") for k in rows))
             continue
         soup = download(url)
@@ -181,7 +154,7 @@ def parse_table(soup, url, now, rows, last):
 def deepseek(endpoint, payload):
     key = os.environ["DEEPSEEK_API_KEY"]
     return transport.post("https://api.deepseek.com/v1/" + endpoint, json=payload,
-                          headers={"Authorization": "Bearer " + key}, allow_redirects=False).json()
+                          headers={"Authorization": "Bearer " + key}, allow_redirects=False, attempts=1, timeout=(3, 10)).json()
 
 
 def ask(prompt, data):
@@ -194,35 +167,17 @@ def ask(prompt, data):
 
 def search(now, rows, last):
     # Only allow a current, dated table with independently verifiable rows.
-    result = deepseek("tools/search", {"query": "site:enkorr.ua роздрібні ціни ОККО БРСМ WOG -site:minfin.com.ua"})
+    result = deepseek("tools/search", {"query": "site:enkorr.ua роздрібні ціни ОККО БРСМ WOG"})
     for hit in result.get("results", [])[:5]:
         url = hit.get("url", "")
         if not allowed(url) or not re.fullmatch(r"https://enkorr.ua/(uk|ru)/news/[\w-]+/\d+", url):
             continue
-        page = deepseek("tools/fetch", {"url": url})
-        content = page.get("content", "")
-        if not content or "minfin.com.ua" in content.lower():
-            continue
-        parse_table(download(url), url, now, rows, last)
-        # Markdown returned by Fetch. Do not trust generated values or column order.
-        lines = [x.strip() for x in content.splitlines() if "|" in x]
-        for i, header in enumerate(lines):
-            if not re.search(r"А-95\s*\|+\s*ДП\s*\|+\s*LPG", header):
-                continue
-            for j in range(i+1, min(i+4, len(lines))):
-                dates = re.findall(r"\b\d\d\.\d\d\.\d\d\b", lines[j])
-                if len(dates) != 3 or len(set(dates)) != 1:
-                    continue
-                date = datetime.strptime(dates[0], "%d.%m.%y").date()
-                if not 0 <= (now.date() - date).days <= 1:
-                    continue
-                for line in lines[j+1:]:
-                    cells = [x.strip() for x in line.strip("|").split("|")]
-                    if len(cells) != 7:
-                        break
-                    if cells[0] in NETWORKS:
-                        for fuel, token in zip(FUELS[1:], cells[1::2]):
-                            add(rows, last, cells[0], fuel, token, url, date.isoformat(), line, content)
+        # Never admit a generated price. Require both the actual source and a model cross-check.
+        candidates = {}
+        parse_table(download(url), url, now, candidates, last)
+        for key, q in candidates.items():
+            if key not in rows and ask("Does this row contain the specified price? Answer YES or NO.", q) == "YES":
+                rows[key] = q
 
 
 def enough(rows):
@@ -234,6 +189,8 @@ def collect(now, last):
     official(rows, last, now)
     visited = set()
     for index in [NEWS, NEWS+"/2", NEWS+"/3"]:
+        if complete(rows):
+            break
         news = download(index)
         for link in news.select("a[href]"):
             url = urljoin(index, link["href"])
@@ -260,57 +217,41 @@ def complete(rows):
     return all(f"{brand}|{fuel}" in rows for brand in NETWORKS for fuel in FUELS[1:])
 
 
-def caption(rows):
-    fallback = "Порівняйте ціни перед поїздкою. На окремих АЗС вони можуть відрізнятися."
-    if os.getenv("DEEPSEEK_API_KEY"):
-        try:
-            text = ask("Одне коротке запрошення порівняти пальне українською за цим JSON. "
-                       "Без цифр, посилань, назв, прогнозів чи додаткових тверджень.", rows)
-            if re.fullmatch(r"[А-ЯІЇЄҐа-яіїєґ’ ,—-]{12,110}[.!]", text) and "порівня" in text.lower():
-                return text
-        except (RuntimeError, ValueError, KeyError, IndexError, TypeError, AttributeError):
-            logging.warning("Template caption used")
-    return fallback
-
-
-def render(rows, last, now, target):
-    grid = ""
-    for i, brand in enumerate(NETWORKS):
-        grid += f'<section><strong class="b{i}">{brand}</strong>'
-        for fuel in FUELS:
-            key = brand + "|" + fuel
+def block(rows, last, arrows=True, day=None):
+    if not enough(rows):
+        return ""
+    lines = ["⛽ ЦІНИ НА ПАЛЬНЕ (грн/л):"]
+    for brand, label in zip(NETWORKS, ("🟢 ОККО", "🟡 WOG", "🔵 БРСМ")):
+        parts = []
+        for product in FUELS:
+            key = brand + "|" + product
             if key not in rows:
-                grid += '<div class="missing">—</div>'
                 continue
             price = rows[key]["price"]
-            prices = [r["price"] for k,r in rows.items() if k.split("|")[1] == fuel]
-            best = "best" if len(prices)>1 and price == min(prices) else ""
-            prev = last.get(key, {}).get("price")
-            delta = "" if prev is None else "=" if price == prev else (
-                ("▲ " if price > prev else "▼ ") + f"{abs(price-prev):.2f}".replace(".", ","))
-            grid += f'<div class="{best}">{price:.2f}<small>{delta}</small></div>'.replace(".", ",")
-        grid += "</section>"
-    sources = sorted({urlsplit(v["source_url"]).hostname + " · " +
-                      datetime.fromisoformat(v["updated_at"]).strftime("%d.%m") for v in rows.values()})
-    html = (ROOT / "templates/fuel_card.html").read_text("utf8")
-    html = html.replace("{{grid}}", grid).replace("{{sources}}", escape("   /   ".join(sources)))
-    html = html.replace("{{date}}", now.strftime("%d.%m.%Y   •   %H:%M"))
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, **browser_options())
-        page = browser.new_page(viewport={"width":1080, "height":1350})
-        page.set_content(html)
-        page.screenshot(path=str(target))
-        browser.close()
+            previous = last.get(key, {}).get("price")
+            delta = ""
+            if arrows and previous is not None and previous != price:
+                delta = "▲" if price > previous else "▼"
+            parts.append(f"{product.removeprefix('А-')} {price:.2f}{delta}")
+        if parts:
+            if day:
+                stamps = [datetime.fromisoformat(v["updated_at"]).date()
+                          for k, v in rows.items() if k.startswith(brand + "|")]
+                if min(stamps) < day:
+                    label += f" ({min(stamps):%d.%m})"
+            lines.append(label + ": " + " | ".join(parts))
+    return "\n".join(lines)
 
 
-def prepare(now, last, dry):
-    TMP.mkdir(exist_ok=True)
-    path = TMP / ("fuel_preview.png" if dry else "fuel_today.png")
-    rows = collect(now, last)
-    if dry:
-        (TMP / "fuel_evidence.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), "utf8")
-    if not enough(rows):
-        logging.error("Fewer than two verified networks. Skipping fuel slot.")
-        return None
-    render(rows, last, now, path)
-    return caption(rows), path, None, {"fuel_last.json": rows}
+def prices(now, last, dry):
+    try:
+        rows = collect(now, last)
+        if dry:
+            TMP.mkdir(exist_ok=True)
+            (TMP / "fuel_evidence.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), "utf8")
+        if enough(rows):
+            return rows
+        logging.warning("Fewer than two verified networks. Omitting fuel prices.")
+    except Exception as exc:
+        logging.warning("Fuel unavailable (%s)", type(exc).__name__)
+    return {}

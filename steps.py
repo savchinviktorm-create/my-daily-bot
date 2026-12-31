@@ -4,31 +4,19 @@ import json
 import os
 import re
 import subprocess
+import random
+from html import escape, unescape
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from schedule_kyiv import KYIV, TIMES, scheduled
 
 import transport
 
 ROOT = Path(__file__).resolve().parent
 STATE = ROOT / "state"
 CONTENT = ROOT / "content"
-KYIV = ZoneInfo("Europe/Kyiv")
-TIMES = {"fuel": "07:45", "morning": "08:08", "steps": "11:11",
-         "advice": "13:13", "photo_advice": "16:00", "evening": "20:20"}
-
-
-def scheduled(now, mode=None):
-    now = now.astimezone(KYIV)
-    # The morning and fuel windows overlap. Actions always specifies its own mode.
-    for name in ([mode] if mode else reversed(TIMES)):
-        hour, minute = map(int, TIMES[name].split(":"))
-        late = (now.hour - hour) * 60 + now.minute - minute
-        if 0 <= late <= 45 and not (name == "photo_advice" and now.weekday() in (2, 3)):
-            return name
-    return None
+MEDIA = ROOT / "media"
 
 
 def read(name):
@@ -53,52 +41,148 @@ def save(changes, persist):
             subprocess.run(["git", *args], cwd=ROOT, check=True)
 
 
-def pair(mode):
-    course = mode == "steps"
-    folder, prefix, name = (("steps", "step", "steps_state.json") if course else
-                            ("photo_advices", "advice", "photo_advices_state.json"))
+def pair(mode="steps"):
+    folder, prefix, name = "steps", "step", "steps_state.json"
     state = read(name)
     if state.get("pending"):
         raise RuntimeError("Reconcile previous pending delivery first")
-    sent = set(state.get("published", []))
     pairs = {}
     for photo in (CONTENT / folder).glob(prefix + "_*.jpg"):
         match = re.fullmatch(prefix + r"_(\d{3,})", photo.stem)
         if match and photo.with_suffix(".txt").is_file() and photo.stat().st_size:
             pairs[int(match[1])] = photo
-    if course:
-        number = state["next_step"]
-        if number not in pairs:
-            return None
-        state["next_step"] = number + 1
-    else:
-        number = min(pairs.keys() - sent, default=None)
-        if number is None:
-            return None
-        state["published"] = sorted(sent | {number})
+    number = state["next_step"]
+    if number not in pairs:
+        return None
+    state["next_step"] = number + 1
     photo = pairs[number]
     post = photo.with_suffix(".txt")
     print(photo.name, "+", post.name)
     return post.read_text("utf8").strip(), photo, None, {name: state}
 
 
+def media(folder, state, once=False):
+    files = sorted((p for p in (MEDIA / folder).iterdir()
+                    if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg"} and p.stat().st_size),
+                   key=lambda p: (not p.stem.isdecimal(), int(p.stem) if p.stem.isdecimal() else 0, p.name))
+    used = state.setdefault("published" if once else folder, [])
+    seen = set(used)
+    photo = next((p for p in files if p.name not in seen), None)
+    if not photo and files and not once:
+        photo = next((p for p in files if not used or p.name != used[-1]), files[0])
+        used.clear()
+    if photo:
+        used.append(photo.name)
+    return photo
+
+
+def next_joke(state):
+    lines = (ROOT / "jokes.txt").read_text("utf8").splitlines()
+    index = state.get("index", 0)
+    if index >= len(lines):
+        return None
+    state["index"] = index + 1
+    return lines[index]
+
+
+def next_advice(changes):
+    # Both text slots consume the same non-overlapping sequence.
+    state = changes["advice_state.json"] = read("advice_state.json")
+    pool = json.loads((CONTENT / "advices_text.json").read_text("utf8"))
+    item = pool[state["index"] % len(pool)]
+    state["index"] += 1
+    return item["text"]
+
+
+# Wednesday posters include non-fiction titles in the pixels, without a text catalog.
+# Reserve a separate fiction rotation for Wednesday evenings.
+WEDNESDAY_AUTHORS = {
+    "Стівен Кінг", "Харукі Муракамі", "Агата Крісті", "Артур Конан Дойл",
+    "Дж.К. Ролінґ", "Кадзуо Ішіґуро", "Ольга Токарчук", "Макс Кідрук",
+    "Чак Поланік", "Жуль Верн", "Айзек Азімов", "Ніл Ґейман", "Герберт Веллс",
+    "Ю Несбьо", "Сергій Жадан", "Євгенія Кузнєцова", "Василь Шкляр", "Марія Матіос",
+    "Френк Герберт", "Ден Браун", "Ребекка Ярос", "Себастьян Фітцек", "Сара Дж. Маас",
+}
+
+
+def evening_book(now, state):
+    wednesday = now.weekday() == 2
+    catalog = (ROOT / "books.txt").read_text("utf8").splitlines()
+    pool = [line for line in catalog if (line.split("|")[1].strip() in WEDNESDAY_AUTHORS) == wednesday]
+    key = "wednesday_index" if wednesday else "index"
+    i = state.get(key, 0)
+    state[key] = i + 1
+    return pool[i % len(pool)]
+
+
 def prepare(mode, now, dry):
-    if mode in ("steps", "photo_advice"):
-        return pair(mode)
-    if mode == "fuel":
-        import fuel
-        return fuel.prepare(now, read("fuel_last.json"), dry)
-    from main import make_post
-    hour, minute = map(int, TIMES[mode].split(":"))
-    slot_time = now.replace(hour=hour, minute=minute)
+    import main
+    import morning
+
+    if mode == "steps":
+        return pair()
+    changes = {}
+    markup = photo = None
     if mode == "advice":
-        pool = json.loads((CONTENT / "advices_text.json").read_text("utf8"))
-        state = read("advice_state.json")
-        item = pool[state["index"] % len(pool)]
-        print("Advice", item["id"])
-        state["index"] += 1
-        return (*make_post(slot_time, advice=item["text"]), {"advice_state.json": state})
-    return (*make_post(slot_time), {})
+        text, markup = main.advice_post(next_advice(changes))
+    elif mode == "photo_advice":
+        state = changes["photo_advices_state.json"] = read("photo_advices_state.json")
+        photo = media("infographics", state, once=True)
+        if not photo:
+            return None
+        text = ""
+    elif mode == "morning":
+        state = changes["morning_state.json"] = read("morning_state.json")
+        photo = media("morning", state)
+        last = read("fuel_last.json")
+        rates, rows = morning.market(now, last, dry)
+        if rows:
+            changes["fuel_last.json"] = rows
+        text, stage, size = morning.format_post(now, rates, rows, last)
+        if dry:
+            print("Morning original:", size, "stage:", stage)
+            morning.audit(rates, rows, last, now.date())
+        markup = main.button("✨ Дізнатися, що чекає сьогодні", main.MINI_APP_URL)
+    elif mode == "afternoon":
+        state = changes["afternoon_state.json"] = read("afternoon_state.json")
+        if now.weekday() == 2:
+            photo = media("books", state)
+            text = "📚 <b>КНИЖКОВА ПОЛИЦЯ</b>\n\n" + random.choice(main.BOOK_CAPTIONS)
+        elif now.weekday() == 3:
+            photo = media("cinema", state)
+            text = main.get_cinema_premieres()
+        else:
+            text = random.choice(main.INTROS_ADVICES) + "\n└ " + escape(next_advice(changes))
+    elif mode == "evening_book":
+        state = changes["evening_book_state.json"] = read("evening_book_state.json")
+        photo = media("parables", state)
+        text, markup = main.book_post(evening_book(now, state))
+    elif mode == "evening":
+        state = changes["evening_state.json"] = read("evening_state.json")
+        photo = media("evening", state)
+        jokes = changes["jokes_state.json"] = read("jokes_state.json")
+        joke = next_joke(jokes)
+        if joke is None:
+            raise RuntimeError("Add new jokes before the next evening post")
+        text = main.evening_parts(now, joke)
+    else:
+        raise ValueError("Unknown slot")
+    return text, photo, markup, changes
+
+
+def delivery_plan(mode, text, photo, markup):
+    if mode != "evening":
+        return transport.plan(text, photo, markup, mode != "steps")
+    combined = "\n\n".join(text)
+    if len(combined) <= (1024 if photo else 4096):
+        return transport.plan(combined, photo, html=True)
+    actions = []
+    for index, part in enumerate(text):
+        for method, data in transport.plan(part, photo if index == 0 else None, html=True):
+            if index:
+                data["disable_notification"] = True
+            actions.append((method, data))
+    return actions
 
 
 def publish(mode, now, dry=False, persist=False, target=None):
@@ -107,35 +191,39 @@ def publish(mode, now, dry=False, persist=False, target=None):
     if key in ledger and not dry:
         print(key, "already reserved or delivered")
         return
-    if not dry and any(k.endswith(":" + TIMES[mode]) and v["status"] != "done"
-                       for k, v in ledger.items()):
+    if not dry and any(k.endswith(":" + TIMES[mode]) and v["status"] != "done" for k, v in ledger.items()):
         raise RuntimeError("Unconfirmed slot. Check channel and state/slots.json")
     item = prepare(mode, now, dry)
     if not item:
-        print("queue empty / waiting for next wave" if mode != "fuel" else "No verified fuel card")
+        print(key, "queue exhausted")
         return
     text, photo, markup, changes = item
-    actions = transport.plan(text, photo, markup, mode in ("morning", "advice", "evening"))
-    print(key, mode, photo, len(text), text.splitlines()[0], [m for m, _ in actions])
+    actions = delivery_plan(mode, text, photo, markup)
+    print(key, mode, photo, [m for m, _ in actions])
     if dry:
+        for method, data in actions:
+            body = data.get("caption", data.get("text", ""))
+            plain = unescape(re.sub("<[^>]+>", "", body)) if data.get("parse_mode") else body
+            print(method, "characters:", len(plain), "raw:", len(body))
+            print(body)
+            if "reply_markup" in data:
+                print(data["reply_markup"])
         return
     if not os.getenv("TELEGRAM_TOKEN", "").strip():
         raise RuntimeError("Missing TELEGRAM_TOKEN")
     if target is not None:
-        time.sleep(max(0, (target - datetime.now(KYIV)).total_seconds()))
         current = datetime.now(KYIV)
         if current.date() != target.date() or scheduled(current, mode) != mode:
-            print("Missed Kyiv slot, no delivery", key)
+            print("Outside scheduled window", key)
             return
-    record = ledger[key] = {"status": "reserved", "ids": [], "photo": Path(photo).name if photo else None}
+    record = ledger[key] = {"status": "reserved", "ids": [], "photo": photo.name if photo else None}
     save({"slots.json": ledger}, persist)
     if target is not None and scheduled(datetime.now(KYIV), mode) != mode:
         del ledger[key]
         save({"slots.json": ledger}, persist)
-        print("Reservation took too long, no delivery", key)
         return
     for method, data in actions:
-        if record["ids"] and photo:
+        if record["ids"] and photo and mode != "evening":
             data["reply_to_message_id"] = record["ids"][0]
         message_id = transport.send(method, data, photo)
         record["ids"].append(message_id)
@@ -143,47 +231,34 @@ def publish(mode, now, dry=False, persist=False, target=None):
             save({"slots.json": ledger}, persist)
     record["status"] = "done"
     save({"slots.json": ledger, **changes}, persist)
-    if mode == "fuel":
-        photo.unlink(missing_ok=True)
     if mode in ("morning", "evening", "advice") and os.getenv("VIBER_TOKEN"):
         from main import send_viber
-        send_viber(text, photo)
+        send_viber("\n\n".join(text) if isinstance(text, list) else text,
+                   photo.relative_to(ROOT) if photo else None)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=TIMES)
+    parser.add_argument("--mode", choices=["auto", *TIMES], default="auto")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--scheduled", action="store_true")
     parser.add_argument("--persist-git", action="store_true")
     args = parser.parse_args()
     now = datetime.now(KYIV)
-    target = now
-    if args.scheduled and args.mode and not args.dry_run:
-        hour, minute = map(int, TIMES[args.mode].split(":"))
-        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        delay = (target - now).total_seconds()
-        if not -46 * 60 < delay <= 420 or scheduled(target, args.mode) != args.mode:
-            print("Outside scheduled window", now.isoformat())
-            return
-        # Fetch external data before the slot so a slow site cannot shift delivery.
-        if delay > 100:
-            time.sleep(delay - 100)
-            now = datetime.now(KYIV)
-    mode = args.mode or scheduled(now)
-    if not mode or (args.scheduled and mode != scheduled(target, mode)):
+    guarded = args.scheduled or args.mode == "auto"
+    mode = scheduled(now) if args.mode == "auto" else args.mode
+    if not mode or (guarded and scheduled(now, mode) != mode):
         print("Outside scheduled slot", now.isoformat())
         return
-    if not args.dry_run and not args.scheduled:
-        parser.error("Live delivery requires --scheduled")
-    if args.persist_git and os.getenv("GITHUB_ACTIONS") != "true":
-        parser.error("Git persistence is only available in Actions")
     if args.dry_run:
         return publish(mode, now, dry=True)
+    if not (os.getenv("PUBLISH_ENABLED") == "true" and os.getenv("GITHUB_ACTIONS") == "true"
+            and args.persist_git):
+        parser.error("Live delivery requires enabled Actions and durable state")
     lock = STATE / "delivery.lock"
     lock.touch(exist_ok=False)
     try:
-        publish(mode, now, persist=args.persist_git, target=target)
+        publish(mode, now, persist=True, target=now if guarded else None)
     finally:
         lock.unlink()
 

@@ -7,3 +7,8 @@ backups/
 my-daily-bot-local-archive/
 state/*.tmp
 state/*.lock
+.venv/
+*.py[cod]
+content/photo_advices/
+.env.local
+.pytest_cache/

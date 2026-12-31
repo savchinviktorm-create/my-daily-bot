@@ -1,79 +1,101 @@
 name: Daily Post
+
 on:
-  # Start 7 minutes early. Each mode waits for its Kyiv slot and accepts up to 45 minutes of delay.
   schedule:
-    - cron: '38 7 * * *'
+    - cron: '8 8 * * *'
       timezone: Europe/Kyiv
-    - cron: '1 8 * * *'
+    - cron: '11 11 * * *'
       timezone: Europe/Kyiv
-    - cron: '4 11 * * *'
+    - cron: '13 13 * * *'
       timezone: Europe/Kyiv
-    - cron: '6 13 * * *'
+    - cron: '0 15 * * *'
       timezone: Europe/Kyiv
-    - cron: '53 15 * * 0,1,2,5,6'
+    - cron: '0 16 * * 3,4'
       timezone: Europe/Kyiv
-    - cron: '13 20 * * *'
+    - cron: '17 17 * * *'
+      timezone: Europe/Kyiv
+    - cron: '20 20 * * *'
       timezone: Europe/Kyiv
   workflow_dispatch:
     inputs:
       mode:
+        description: Kyiv slot
+        type: choice
+        default: auto
+        options: [auto, morning, steps, advice, photo_advice, afternoon, evening_book, evening]
+      dry_run:
         description: Preview only
         type: choice
-        required: true
-        options: [fuel, morning, steps, advice, photo_advice, evening]
+        default: 'true'
+        options: ['true', 'false']
 
 permissions:
-  contents: write
-concurrency:
-  group: daily-post-${{ github.event_name }}
-  cancel-in-progress: false
+  contents: read
 
 jobs:
+  resolve:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.PUBLISH_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.slot.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: schedule_kyiv.py
+          sparse-checkout-cone-mode: false
+      - id: slot
+        env:
+          CRON: ${{ github.event.schedule }}
+          REQUESTED: ${{ inputs.mode || 'auto' }}
+        run: python3 schedule_kyiv.py >> "$GITHUB_OUTPUT"
+
   publish:
-    if: github.event_name == 'workflow_dispatch' || vars.PUBLISH_ENABLED == 'true'
+    needs: resolve
+    if: needs.resolve.outputs.mode != ''
+    concurrency:
+      group: daily-${{ needs.resolve.outputs.mode }}-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run != 'false' && 'preview' || 'live' }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 16
     env:
+      MODE: ${{ needs.resolve.outputs.mode }}
+      PUBLISH_ENABLED: ${{ vars.PUBLISH_ENABLED }}
+      GUARDED: ${{ github.event_name == 'schedule' || inputs.mode == 'auto' }}
+      MINI_APP_URL: ${{ vars.MINI_APP_URL }}
       PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v6
         with:
           ref: main
+          fetch-depth: 1
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           cache: pip
       - run: python -m pip install -r requirements.txt
-      - name: Set slot
-        env:
-          CRON: ${{ github.event.schedule }}
-          PREVIEW: ${{ inputs.mode }}
-        run: |
-          case "$CRON" in
-            '38 7 '* ) mode=fuel ;;
-            '1 8 '* ) mode=morning ;;
-            '4 11 '* ) mode=steps ;;
-            '6 13 '* ) mode=advice ;;
-            '53 15 '* ) mode=photo_advice ;;
-            '13 20 '* ) mode=evening ;;
-            '' ) mode="$PREVIEW" ;;
-            * ) exit 1 ;;
-          esac
-          echo "MODE=$mode" >> "$GITHUB_ENV"
-      - if: env.MODE == 'fuel'
-        run: python -m playwright install --with-deps chromium
       - name: Preview
-        if: github.event_name == 'workflow_dispatch'
-        run: python main.py --mode "$MODE" --dry-run
-      - name: Scheduled delivery
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run != 'false'
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          args=()
+          if [[ "$GUARDED" == true ]]; then args+=(--scheduled); fi
+          python main.py --mode "$MODE" --dry-run "${args[@]}"
+      - name: Deliver enabled slot
+        if: vars.PUBLISH_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.dry_run == 'false')
         env:
           TELEGRAM_TOKEN: ${{ secrets.TOKEN }}
-          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           VIBER_TOKEN: ${{ secrets.VIBER_TOKEN }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git pull --rebase origin main
-          python main.py --mode "$MODE" --scheduled --persist-git
+          args=()
+          if [[ "$GUARDED" == true ]]; then args+=(--scheduled); fi
+          python main.py --mode "$MODE" --persist-git "${args[@]}"

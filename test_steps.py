@@ -9,6 +9,10 @@ from unittest.mock import Mock, patch
 import requests
 from bs4 import BeautifulSoup
 
+import yaml
+import main
+import morning
+import schedule_kyiv
 import fuel
 import steps
 import transport
@@ -77,18 +81,34 @@ class Delivery(unittest.TestCase):
         steps.publish("steps", self.now)
         self.assertEqual(steps.read("steps_state.json")["next_step"], 93)
 
-    def test_photo_waves_and_preview(self):
-        steps.publish("photo_advice", self.now)
-        self.add("photo_advices/advice_002", 29)
-        steps.publish("photo_advice", self.now, dry=True)
-        self.request.assert_not_called()
-        self.assertFalse(steps.read("slots.json"))
-        steps.publish("photo_advice", self.now)
-        steps.publish("photo_advice", self.now + timedelta(days=1))
-        self.add("photo_advices/advice_001", 29)
-        steps.publish("photo_advice", self.now + timedelta(days=2))
-        self.assertEqual(self.request.call_count, 2)
-        self.assertEqual(steps.read("photo_advices_state.json")["published"], [1,2])
+    def test_original_photos(self):
+        with patch.object(steps, "MEDIA", steps.CONTENT):
+            folder = steps.CONTENT / "infographics"
+            folder.mkdir()
+            for name in ("10.jpg", "2.jpg"):
+                (folder / name).write_bytes(b"image")
+            steps.publish("photo_advice", self.now, dry=True)
+            self.request.assert_not_called()
+            self.assertFalse(steps.read("slots.json"))
+            for offset in range(3):
+                steps.publish("photo_advice", self.now + timedelta(days=offset))
+            self.assertEqual(self.request.call_count, 2)
+            self.assertNotIn("caption", self.request.call_args.kwargs["data"])
+            self.assertEqual(len(list(folder.iterdir())), 2)
+            self.assertEqual(steps.read("photo_advices_state.json")["published"], ["2.jpg", "10.jpg"])
+
+    def test_evening_cursor(self):
+        steps.save({"evening_state.json": {}, "jokes_state.json": {}}, False)
+        with patch("main.get_movie", return_value="🎬 " + "x"*1200):
+            steps.publish("evening", self.now)
+            steps.publish("evening", self.now)
+        self.assertEqual(self.request.call_count, 3)
+        parts = [c.kwargs["data"] for c in self.request.call_args_list]
+        self.assertIn("superapp", parts[0]["caption"])
+        self.assertIn("АНЕКДОТ", parts[1]["text"])
+        self.assertIn("🎬", parts[2]["text"])
+        self.assertTrue(all(x["disable_notification"] for x in parts[1:]))
+        self.assertEqual(steps.read("jokes_state.json")["index"], 1)
 
     def test_checkpoint_paths(self):
         with patch("steps.subprocess.run") as git:
@@ -107,13 +127,47 @@ class Content(unittest.TestCase):
             for mode,t in steps.TIMES.items():
                 h,m = map(int,t.split(":"))
                 when = datetime(2026, month, 5, h-utc_offset, m, tzinfo=timezone.utc)
+                if mode == "afternoon":
+                    when += timedelta(days=(2-when.weekday()) % 7)
                 self.assertEqual(steps.scheduled(when),mode)
                 for offset in (0, 5, 25, 45):
                     self.assertEqual(steps.scheduled(when + timedelta(minutes=offset), mode), mode)
                 for offset in (-1, 46):
                     self.assertIsNone(steps.scheduled(when + timedelta(minutes=offset), mode))
         for day in [7,8]:
-            self.assertIsNone(steps.scheduled(datetime(2026,1,day,16,tzinfo=steps.KYIV)))
+            self.assertEqual(steps.scheduled(datetime(2026,1,day,16,tzinfo=steps.KYIV)), "afternoon")
+
+    def test_explicit_and_auto(self):
+        monday = datetime(2026,12,28,16,tzinfo=steps.KYIV)
+        self.assertIsNone(steps.scheduled(monday))
+        self.assertEqual(schedule_kyiv.resolve(monday, mode="afternoon"), "afternoon")
+        self.assertEqual(schedule_kyiv.resolve(monday, mode="morning"), "morning")
+        with patch.dict(steps.os.environ, PUBLISH_ENABLED="false", GITHUB_ACTIONS="true"), \
+             patch("sys.argv", ["main.py","--mode","morning","--persist-git"]), \
+             patch("steps.publish") as send, patch("sys.stderr"):
+            with self.assertRaises(SystemExit):
+                steps.main()
+            send.assert_not_called()
+
+    def test_joke_queue(self):
+        state = {}
+        jokes = [steps.next_joke(state) for _ in range(798)]
+        self.assertEqual(len(set(jokes)), 798)
+        self.assertNotIn(None, jokes)
+        self.assertIsNone(steps.next_joke(state))
+
+    def test_morning_rotation(self):
+        state = {}
+        paths = [steps.media("morning", state) for _ in range(267)]
+        self.assertEqual(len(set(paths[:266])), 266)
+        self.assertEqual(paths[266], paths[0])
+
+    def test_tmdb(self):
+        movie = dict(title="A & B", release_date="2026-12-12", vote_average=7, overview="<тест>")
+        with patch.object(main,"TMDB_API_KEY","test"), patch("main.http.get") as get:
+            get.return_value.json.return_value = {"results":[movie]*6}
+            self.assertEqual(main.get_cinema_premieres().count("A &amp; B"), 5)
+            self.assertIn("&lt;тест&gt;",main.get_movie())
 
     def test_paragraphs(self):
         text = "x"*3000+"\n\n"+"y"*2200
@@ -124,7 +178,7 @@ class Content(unittest.TestCase):
 
     def test_all_posts(self):
         pool = json.loads((steps.CONTENT / "advices_text.json").read_text("utf8"))
-        self.assertTrue(pool)
+        self.assertEqual(len(pool), 858)
         self.assertEqual(len({x["id"] for x in pool}), len(pool))
         self.assertEqual(len({x["source_hash"] for x in pool}), len(pool))
         for item in pool:
@@ -139,23 +193,94 @@ class Content(unittest.TestCase):
             self.assertEqual(actions[-1][1].get("text",actions[0][1]["caption"]),text)
 
     def test_calendar(self):
-        import main
-        with patch("main.get_currency_logic", return_value=""):
-            for day in (datetime(2026,12,31,8,8), datetime(2027,1,1,8,8),
-                        datetime(2027,2,1,8,8), datetime(2027,2,28,8,8),
-                        datetime(2028,2,28,8,8), datetime(2028,2,29,8,8),
-                        datetime(2027,4,30,8,8), datetime(2027,9,30,8,8)):
-                with patch("main.get_now",return_value=day):
-                    post = main.make_post(day)[0]
-                    for file in ("history","Holiday","Wiking"):
-                        value = main.get_data_by_date(file)
-                        self.assertIn(value,post)
-                        self.assertTrue(value)
-                        self.assertNotIn(value, ("Дані відсутні", "Помилка", "Файл не знайдено"))
-                    self.assertEqual("день рідкісних захворювань" in post,
-                                     day.month == 2 and (day + timedelta(days=1)).month == 3)
-                    self.assertIn("📜 <b>Цей день в історії:</b> "+main.get_data_by_date("Wiking"),post)
-                    self.assertIn("└ "+main.get_data_by_date("history"),post)
+        for d in [datetime(2027,2,28), datetime(2028,2,28), datetime(2028,2,29)]:
+            self.assertEqual("день рідкісних захворювань" in morning.data("Holiday", d),
+                             (d + timedelta(days=1)).month == 3)
+
+    def test_morning_all_days(self):
+        from html import unescape
+        rates = ("💰 КУРС ВАЛЮТ\n🇺🇦 НБУ: USD 45.23 | EUR 47.98\n"
+                 "🏦 ПриватБанк: USD 45.20/45.66 | EUR 47.86/48.54\n"
+                 "🐾 Монобанк: USD 45.21/45.65 | EUR 47.87/48.53\n₿ Bitcoin (BTC): 100 000.00 USDT")
+        rows = {b+"|"+f: dict(price=100.99, updated_at="2027-12-31") for b in fuel.NETWORKS for f in fuel.FUELS}
+        last = {k: dict(price=100) for k in rows}
+        for i in range(366):
+            d = (datetime(2028,1,1) + timedelta(days=i)).date()
+            body, stage, _ = morning.format_post(d, rates, rows, last)
+            self.assertLessEqual(len(unescape(body).encode("utf-16-le"))//2, 1024)
+            self.assertEqual(body.count("100.99"), 12)
+            self.assertIn("USDT\n⛽", body)
+            self.assertIn(morning.data("history", d), unescape(body))
+            self.assertIn(morning.data("Holiday", d), unescape(body))
+            self.assertIn("100 000.00 USDT", body)
+            self.assertEqual(len(transport.plan(body, "test.jpg", html=True)), 1)
+        self.assertTrue("▲" in fuel.block(rows, last))
+        self.assertEqual(fuel.block({}, {}), "")
+
+    def test_morning_fallback(self):
+        d = datetime(2028,1,1,tzinfo=steps.KYIV)
+        with patch("fuel.collect", side_effect=RuntimeError), patch("morning.bank",return_value="ok"), \
+             patch("morning.bitcoin",return_value="BTC"):
+            text, photo, markup, changes = steps.prepare("morning",d,False)
+        self.assertNotIn("⛽",text)
+        self.assertIn("Bitcoin",text)
+        self.assertNotIn("fuel_last.json", changes)
+        self.assertEqual(photo.parent.name, "morning")
+        self.assertIn("Дізнатися",str(markup))
+
+    def test_week(self):
+        with patch("main.get_cinema_premieres", return_value="cinema"):
+            for i in range(7):
+                d = datetime(2026,12,28) + timedelta(days=i)
+                post, image, _, state = steps.prepare("afternoon",d,True)
+                if i == 2:
+                    self.assertIn("КНИЖКОВА ПОЛИЦЯ",post)
+                    self.assertEqual(image.parent.name,"books")
+                elif i == 3:
+                    self.assertEqual(post,"cinema")
+                    self.assertEqual(image.parent.name,"cinema")
+                else:
+                    self.assertIn("advice_state.json",state)
+                book, cover, markup, changes = steps.prepare("evening_book",d,True)
+                self.assertEqual(cover.parent.name,"parables")
+                self.assertIn("КНИГА НА ВЕЧІР",book)
+                self.assertIn("boock1bot",str(markup))
+                self.assertIn("wednesday_index" if i==2 else "index",changes["evening_book_state.json"])
+        text,button = main.advice_post("A & B")
+        self.assertIn("ПРОСТО ПРО СКЛАДНЕ:",text)
+        self.assertIn("A &amp; B",text)
+        self.assertIn("lifechaksdaybot",str(button))
+
+    def test_single_evening(self):
+        with patch("main.get_movie", return_value="🎬 Кіно"):
+            parts = main.evening_parts(datetime(2026,12,31), "Жарт")
+        [(method,payload)] = steps.delivery_plan("evening",parts,"x.jpg",None)
+        self.assertEqual(method,"sendPhoto")
+        body = payload["caption"]
+        self.assertLess(body.index("superapp"),body.index("Жарт"))
+        self.assertLess(body.index("Жарт"),body.index("🎬 Кіно"))
+
+    def test_workflow(self):
+        raw = (steps.ROOT/".github/workflows/daily.yml").read_text("utf8")
+        wf = yaml.load(raw,Loader=yaml.BaseLoader)
+        cfg = wf["on"]
+        modes = cfg["workflow_dispatch"]["inputs"]
+        self.assertEqual(modes["dry_run"]["default"],"true")
+        self.assertEqual(modes["dry_run"]["options"],["true","false"])
+        self.assertEqual(modes["mode"]["options"],["auto",*steps.TIMES])
+        self.assertEqual(len(cfg["schedule"]),7)
+        now = datetime(2026,12,31,15,45,tzinfo=steps.KYIV)
+        for mode, trigger in zip(steps.TIMES, cfg["schedule"]):
+            self.assertEqual(trigger["timezone"],"Europe/Kyiv")
+            self.assertEqual(schedule_kyiv.resolve(now,trigger["cron"]),mode)
+            self.assertEqual(schedule_kyiv.resolve(now,"",mode),mode)
+        self.assertEqual(schedule_kyiv.resolve(now),"photo_advice")
+        self.assertEqual(schedule_kyiv.resolve(now+timedelta(minutes=1)),"")
+        self.assertIn("vars.PUBLISH_ENABLED == 'true'",raw)
+        self.assertIn("inputs.dry_run == 'false'",raw)
+        self.assertIn("git pull --rebase",raw)
+        self.assertIn("needs.resolve.outputs.mode",wf["jobs"]["publish"]["concurrency"]["group"])
+        self.assertNotIn("playwright",raw)
 
     def test_calendar_coverage(self):
         import main
@@ -192,9 +317,8 @@ class Content(unittest.TestCase):
         self.assertFalse(fuel.verified(dict(q,price=71.40),"ДП 71,45"))
         self.assertFalse(fuel.verified(dict(q,price=151,raw_evidence="151.00"),"151.00"))
         self.assertFalse(fuel.enough({"WOG|ДП":q,"WOG|Газ":q}))
-        with patch("fuel.collect",return_value={"WOG|ДП":q}),patch("fuel.render") as render:
-            self.assertIsNone(fuel.prepare(datetime.now(),{},False))
-            render.assert_not_called()
+        with patch("fuel.collect",return_value={"WOG|ДП":q}):
+            self.assertEqual(fuel.prices(datetime.now(),{},False),{})
 
     def test_fuel_dates(self):
         soup=BeautifulSoup("<table><tr><th>Мережа А-95 ДП LPG</th></tr>"
