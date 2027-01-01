@@ -1,1 +1,52 @@
-{}
+{
+  "2026-12-31:17:17": {
+    "status": "done",
+    "ids": [
+      1627
+    ],
+    "photo": "1.png"
+  },
+  "2026-12-31:20:20": {
+    "status": "done",
+    "ids": [
+      1628
+    ],
+    "photo": "Gemini_Generated_Image_a8hr3ea8hr3ea8hr.jpg"
+  },
+  "2027-01-01:08:08": {
+    "status": "done",
+    "ids": [
+      1630
+    ],
+    "photo": "3.jpg"
+  },
+  "2027-01-01:11:11": {
+    "status": "done",
+    "ids": [
+      1631,
+      1632
+    ],
+    "photo": "step_001.jpg"
+  },
+  "2027-01-01:13:13": {
+    "status": "done",
+    "ids": [
+      1633
+    ],
+    "photo": null
+  },
+  "2027-01-01:15:00": {
+    "status": "done",
+    "ids": [
+      1634
+    ],
+    "photo": "1.jpg"
+  },
+  "2027-01-01:17:17": {
+    "status": "done",
+    "ids": [
+      1635
+    ],
+    "photo": "2.png"
+  }
+}
