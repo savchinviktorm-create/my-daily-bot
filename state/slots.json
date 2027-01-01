@@ -43,8 +43,10 @@
     "photo": "1.jpg"
   },
   "2027-01-01:17:17": {
-    "status": "reserved",
-    "ids": [],
+    "status": "done",
+    "ids": [
+      1635
+    ],
     "photo": "2.png"
   }
 }
