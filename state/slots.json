@@ -34,5 +34,10 @@
       1633
     ],
     "photo": null
+  },
+  "2027-01-01:15:00": {
+    "status": "reserved",
+    "ids": [],
+    "photo": "1.jpg"
   }
 }
