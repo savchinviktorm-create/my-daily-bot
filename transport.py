@@ -71,6 +71,10 @@ def chunks(text):
         yield text
 
 
+def plain(text):
+    return unescape(re.sub(r"<[^>]+>", "", text)).replace("\xa0", " ")
+
+
 def plan(text, photo=None, markup=None, html=False):
     text = text.strip()
     if not text and photo:
@@ -80,12 +84,13 @@ def plan(text, photo=None, markup=None, html=False):
     common = {"parse_mode": "HTML"} if html else {}
     actions = []
     if photo:
-        caption = text if len(text) <= 1024 else text.splitlines()[0]
-        if len(caption) > 1024:
-            caption = " ".join(unescape(re.sub("<[^>]+>", "", caption)).split())[:100] + "вЂ¦"
+        fits = len(plain(text) if html else text) <= 1024
+        caption = text if fits else text.splitlines()[0]
+        if not fits and len(caption) > 1024:
+            caption = " ".join(unescape(re.sub("<[^>]+>", "", caption)).split())[:100] + "…"
             common = {}
         actions.append(("sendPhoto", dict(common, caption=caption)))
-        if len(text) <= 1024:
+        if fits:
             text = ""
     if html and len(text) > 4096:
         text = unescape(re.sub("<[^>]+>", "", text))
@@ -103,8 +108,9 @@ def send(method, data, photo=None):
         raise RuntimeError("Missing TELEGRAM_TOKEN")
     files = None
     if method == "sendPhoto":
-        path = Path(photo)
-        files = {"photo": (path.name, path.read_bytes(), "image/png" if path.suffix == ".png" else "image/jpeg")}
+        payload = photo.getvalue() if hasattr(photo, "getvalue") else Path(photo).read_bytes()
+        name = photo.name if hasattr(photo, "getvalue") else Path(photo).name
+        files = {"photo": (name, payload, "image/png" if name.lower().endswith(".png") else "image/jpeg")}
     response = post(f"https://api.telegram.org/bot{token}/{method}",
                     data={"chat_id": "@prostir_kor", **data}, files=files, timeout=(8, 40))
     try:

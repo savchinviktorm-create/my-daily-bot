@@ -1,4 +1,4 @@
-"""Fuel quotes from this run only. Evidence is extracted visible page text."""
+"""Fuel quotes with dated fallback. Evidence is extracted visible page text."""
 from datetime import datetime
 from pathlib import Path
 import json
@@ -180,10 +180,6 @@ def search(now, rows, last):
                 rows[key] = q
 
 
-def enough(rows):
-    return len({key.split("|")[0] for key in rows}) >= 2
-
-
 def collect(now, last):
     rows = {}
     official(rows, last, now)
@@ -218,9 +214,9 @@ def complete(rows):
 
 
 def block(rows, last, arrows=True, day=None):
-    if not enough(rows):
+    if not rows:
         return ""
-    lines = ["⛽ ЦІНИ НА ПАЛЬНЕ (грн/л):"]
+    lines = ["⛽ Пальне (грн/л)"]
     for brand, label in zip(NETWORKS, ("🟢 ОККО", "🟡 WOG", "🔵 БРСМ")):
         parts = []
         for product in FUELS:
@@ -237,21 +233,49 @@ def block(rows, last, arrows=True, day=None):
             if day:
                 stamps = [datetime.fromisoformat(v["updated_at"]).date()
                           for k, v in rows.items() if k.startswith(brand + "|")]
-                if min(stamps) < day:
+                if min(stamps) < day or any(v.get("cached") for k, v in rows.items() if k.startswith(brand + "|")):
                     label += f" ({min(stamps):%d.%m})"
             lines.append(label + ": " + " | ".join(parts))
     return "\n".join(lines)
 
 
-def prices(now, last, dry):
+def prices(now, last, dry, cache):
     try:
-        rows = collect(now, last)
-        if dry:
-            TMP.mkdir(exist_ok=True)
-            (TMP / "fuel_evidence.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), "utf8")
-        if enough(rows):
-            return rows
-        logging.warning("Fewer than two verified networks. Omitting fuel prices.")
+        fresh = collect(now, last)
     except Exception as exc:
         logging.warning("Fuel unavailable (%s)", type(exc).__name__)
-    return {}
+        fresh = {}
+    rows = {}
+    for brand in NETWORKS:
+        # Use a single date per network. Never label yesterday's prices as live.
+        candidates = []
+        for source, quotes in (("live", fresh), ("cache", cache)):
+            for key, q in quotes.items():
+                if not key.startswith(brand + "|"):
+                    continue
+                try:
+                    stamp = datetime.fromisoformat(q["updated_at"]).date()
+                    if stamp > now.date() or not verified(q, q["raw_evidence"]):
+                        continue
+                    origin = "enkorr" if source == "live" and q["source_url"].startswith(NEWS) else source
+                    candidates.append((stamp, origin, key, q))
+                except (KeyError, TypeError, ValueError):
+                    logging.warning("Invalid quote for %s", key)
+        if not candidates:
+            print(brand, "missing")
+            continue
+        stamp = max(c[0] for c in candidates)
+        selected = {}
+        for day, source, key, quote in candidates:
+            if day == stamp:
+                selected.setdefault(key, (source, quote))
+        for source in sorted({s for s, _ in selected.values()}):
+            print(brand, f"{source}({stamp:%d.%m})")
+        for key, (source, quote) in selected.items():
+            if source != "cache":
+                cache[key] = quote
+            rows[key] = dict(quote, cached=source == "cache")
+    if dry:
+        TMP.mkdir(exist_ok=True)
+        (TMP / "fuel_evidence.json").write_text(json.dumps(fresh, ensure_ascii=False, indent=2), "utf8")
+    return rows

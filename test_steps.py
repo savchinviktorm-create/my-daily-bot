@@ -10,6 +10,9 @@ import requests
 from bs4 import BeautifulSoup
 
 import yaml
+from PIL import Image
+import cards
+import course
 import main
 import morning
 import schedule_kyiv
@@ -60,7 +63,7 @@ class Delivery(unittest.TestCase):
         steps.publish("steps", self.now)
         self.assertEqual(self.request.call_args_list[3].kwargs["data"]["caption"], "Title")
         self.assertEqual(self.request.call_args.kwargs["data"]["reply_to_message_id"], 321)
-        self.assertEqual(len(self.request.call_args.kwargs["data"]["text"]), 1025)
+        self.assertEqual(len(self.request.call_args.kwargs["data"]["text"]), 1019)
 
     def test_ambiguous(self):
         self.add("steps/step_001", 1200)
@@ -86,7 +89,7 @@ class Delivery(unittest.TestCase):
             folder = steps.CONTENT / "infographics"
             folder.mkdir()
             for name in ("10.jpg", "2.jpg"):
-                (folder / name).write_bytes(b"image")
+                Image.new("RGB", (60, 100), "green").save(folder / name)
             steps.publish("photo_advice", self.now, dry=True)
             self.request.assert_not_called()
             self.assertFalse(steps.read("slots.json"))
@@ -112,9 +115,9 @@ class Delivery(unittest.TestCase):
 
     def test_checkpoint_paths(self):
         with patch("steps.subprocess.run") as git:
-            steps.save({"slots.json":{}}, True)
+            steps.save({"slots.json":{}, "fuel_cache.json":{}}, True)
             args = [c.args[0] for c in git.call_args_list]
-            self.assertEqual(args[0], ["git","add","--","state/slots.json"])
+            self.assertEqual(args[0], ["git","add","--","state/slots.json","state/fuel_cache.json"])
             self.assertEqual(args[2][1:3], ["pull","--rebase"])
             self.assertEqual(args[3][1], "push")
             with self.assertRaises(ValueError):
@@ -187,10 +190,11 @@ class Content(unittest.TestCase):
             self.assertEqual(hashlib.sha256(item["text"].encode()).hexdigest(),item["source_hash"])
         for path in (steps.CONTENT/"steps").glob("step_*.txt"):
             text=path.read_text("utf8").strip()
-            actions=transport.plan(text,path.with_suffix(".jpg"))
+            actions=steps.delivery_plan("steps",course.caption(text),path.with_suffix(".jpg"),None)
             self.assertTrue(path.with_suffix(".jpg").is_file())
-            self.assertLessEqual(len(actions[0][1]["caption"]),1024)
-            self.assertEqual(actions[-1][1].get("text",actions[0][1]["caption"]),text)
+            self.assertLessEqual(len(transport.plain(actions[0][1]["caption"])),1024)
+            self.assertEqual([m for m,_ in actions], ["sendPhoto"])
+            self.assertEqual(actions[0][1]["caption"].count(text.splitlines()[0]),1)
 
     def test_calendar(self):
         for d in [datetime(2027,2,28), datetime(2028,2,28), datetime(2028,2,29)]:
@@ -207,11 +211,11 @@ class Content(unittest.TestCase):
         for i in range(366):
             d = (datetime(2028,1,1) + timedelta(days=i)).date()
             body, stage, _ = morning.format_post(d, rates, rows, last)
-            self.assertLessEqual(len(unescape(body).encode("utf-16-le"))//2, 1024)
+            self.assertLessEqual(len(transport.plain(body).encode("utf-16-le"))//2, 1024)
             self.assertEqual(body.count("100.99"), 12)
-            self.assertIn("USDT\n⛽", body)
+            self.assertIn("USDT\n\n<b>⛽", body)
             self.assertIn(morning.data("history", d), unescape(body))
-            self.assertIn(morning.data("Holiday", d), unescape(body))
+            self.assertIn(morning.data("Holiday", d).split(", ")[0], unescape(body))
             self.assertIn("100 000.00 USDT", body)
             self.assertEqual(len(transport.plan(body, "test.jpg", html=True)), 1)
         self.assertTrue("▲" in fuel.block(rows, last))
@@ -222,9 +226,9 @@ class Content(unittest.TestCase):
         with patch("fuel.collect", side_effect=RuntimeError), patch("morning.bank",return_value="ok"), \
              patch("morning.bitcoin",return_value="BTC"):
             text, photo, markup, changes = steps.prepare("morning",d,False)
-        self.assertNotIn("⛽",text)
-        self.assertIn("Bitcoin",text)
-        self.assertNotIn("fuel_last.json", changes)
+        self.assertIn("⛽",text)
+        self.assertIn("BTC",text)
+        self.assertIn("fuel_cache.json", changes)
         self.assertEqual(photo.parent.name, "morning")
         self.assertIn("Дізнатися",str(markup))
 
@@ -316,9 +320,57 @@ class Content(unittest.TestCase):
         self.assertFalse(fuel.verified(q,"ДП 71,45",50))
         self.assertFalse(fuel.verified(dict(q,price=71.40),"ДП 71,45"))
         self.assertFalse(fuel.verified(dict(q,price=151,raw_evidence="151.00"),"151.00"))
-        self.assertFalse(fuel.enough({"WOG|ДП":q,"WOG|Газ":q}))
+        q["updated_at"] = "2027-01-01"
         with patch("fuel.collect",return_value={"WOG|ДП":q}):
-            self.assertEqual(fuel.prices(datetime.now(),{},False),{})
+            self.assertIn("WOG|ДП",fuel.prices(datetime(2027,1,1),{},False,{}))
+
+    def test_cache_when_all_sources_fail(self):
+        day = datetime(2028, 1, 1, tzinfo=steps.KYIV)
+        cache = steps.read("fuel_cache.json")
+        with patch.dict(fuel.os.environ, DEEPSEEK_API_KEY=""), \
+             patch("transport.get", side_effect=RuntimeError("HTTP 403")):
+            rows = fuel.prices(day, {}, False, cache)
+        self.assertTrue(rows)
+        self.assertEqual(set(rows), set(cache))
+        block = fuel.block(rows, {}, day=day.date())
+        for brand in fuel.NETWORKS:
+            stamp = max(datetime.fromisoformat(v["updated_at"]).date()
+                        for k,v in cache.items() if k.startswith(brand + "|"))
+            self.assertIn(f"{brand.split('-')[0]} ({stamp:%d.%m})", block)
+        with patch("fuel.collect", return_value={}):
+            self.assertEqual(fuel.prices(day, {}, False, cache), rows)
+
+    def test_cache_refresh(self):
+        q = dict(price=71.45, raw_evidence="ДП 71,45", source_url=fuel.NEWS, updated_at="2027-01-02")
+        cache = {}
+        with patch("fuel.collect", return_value={"WOG|ДП":q}):
+            fuel.prices(datetime(2027,1,3), {}, False, cache)
+        self.assertEqual(cache, {"WOG|ДП":q})
+
+    def test_html_and_viber(self):
+        with patch("morning.data", return_value="A & B <C>"):
+            text, _, _ = morning.format_post(datetime(2027,1,1), "test", {}, {})
+        self.assertIn("A &amp; B &lt;C&gt;", text)
+        self.assertNotIn("До Нового року", text)
+        self.assertIn("A & B <C>", main.strip_html_for_viber(text))
+        self.assertEqual(main.strip_html_for_viber("<b>Крок</b>\n<blockquote>ї &amp; є</blockquote>"),
+                         "Крок\nї & є")
+        html = "<b>" + "a"*1020 + "</b>"
+        self.assertEqual(len(transport.plan(html, "x.jpg", html=True)), 1)
+
+    def test_artwork(self):
+        card = cards.advice_card(cards.GLYPHS)
+        self.assertEqual(Image.open(card).size, (1200,675))
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/"sample.png"
+            Image.new("RGB",(31,60),"red").save(path)
+            original = path.read_bytes()
+            im = Image.open(cards.infographic(path))
+            self.assertEqual(im.size, (48,60))
+            self.assertEqual(im.crop((8,0,39,60)).tobytes(), Image.open(path).tobytes())
+            self.assertEqual(path.read_bytes(), original)
+            Image.new("RGB",(48,60)).save(path)
+            self.assertEqual(cards.infographic(path),path)
 
     def test_fuel_dates(self):
         soup=BeautifulSoup("<table><tr><th>Мережа А-95 ДП LPG</th></tr>"

@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
-from html import escape, unescape
+from html import escape
 from pathlib import Path
 
 import fuel
@@ -20,7 +20,7 @@ MONO = "https://api.monobank.ua/bank/currency"
 BTC = ("https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT",
        "https://data-api.binance.vision/api/v3/ticker/price?symbol=BTCUSDT",
        "https://api.bybit.com/v5/market/tickers?category=spot&symbol=BTCUSDT")
-DIVIDER = "✨ ✨ ✨ ✨ ✨"
+
 
 
 @lru_cache
@@ -54,7 +54,8 @@ def positive(value):
 
 
 def bank(url, now):
-    rates = fetch(url, now)
+    endpoint = NBU.replace("?json", f"?date={now:%Y%m%d}&json") if url == NBU else url
+    rates = fetch(endpoint, now)
     values = []
     for code, number in (("USD", 840), ("EUR", 978)):
         if url == NBU:
@@ -85,15 +86,16 @@ def bitcoin(now):
                 price = positive(item.get("price", item.get("lastPrice")))
                 return f"{price:,.2f} USDT".replace(",", " ")
         except Exception as exc:
-            logging.warning("BTC feed failed (%s)", type(exc).__name__)
+            logging.warning("BTC %s failed (%s)", url.split("/")[2],
+                            str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__)
     return "—"
 
 
-def market(now, last, dry):
-    labels = {NBU: "🇺🇦 НБУ", PRIVAT: "🏦 ПриватБанк", MONO: "🐾 Монобанк"}
-    lines = ["💰 КУРС ВАЛЮТ"]
+def market(now, last, dry, cache):
+    labels = {NBU: "🇺🇦 НБУ", PRIVAT: "🏦 Приват", MONO: "🐾 Моно"}
+    lines = []
     with ThreadPoolExecutor(max_workers=5) as pool:
-        prices = pool.submit(fuel.prices, now, last, dry)
+        prices = pool.submit(fuel.prices, now, last, dry, cache)
         btc = pool.submit(bitcoin, now)
         banks = {url: pool.submit(bank, url, now) for url in labels}
         for url, task in banks.items():
@@ -103,7 +105,7 @@ def market(now, last, dry):
                 logging.warning("%s unavailable (%s)", labels[url], type(exc).__name__)
                 value = "—"
             lines.append(f"{labels[url]}: {value}")
-        lines.append("₿ Bitcoin (BTC): " + btc.result())
+        lines.append("₿ BTC: " + btc.result())
         return "\n".join(lines), prices.result()
 
 
@@ -113,37 +115,40 @@ def format_post(day, rates, rows, last, quote_day=None):
     day = day.date() if isinstance(day, datetime) else day
     days = (date(day.year + 1, 1, 1) - day).days
 
-    def render(stage, event):
-        divider = DIVIDER if stage == 0 else "✨"
-        wish = "Ваше привітання сьогодні дуже чекають! 🧸" if stage < 3 else "Привітайте! 🧸"
-        signs = "└ Дізнайся астрологічний прогноз і отримай своє особисте передбачення на день." if stage < 2 else ""
-        parts = [
-            "🌅 ДОБРОГО РАНКУ!", f"📅 Сьогодні: {day:%d.%m.%Y}", divider,
-            f"🎂 Іменини сьогодні святкують:\n└ {names}", wish,
-            "🎉 Свята: " + holidays, "📜 Цей день в історії: " + event, divider,
-            rates, fuel.block(rows, last, arrows=stage == 0, day=quote_day or day),
-            f"🎄 До Нового Року: {days} дн.", divider,
-            "🔮 ТВІЙ ПЕРСОНАЛЬНИЙ ГОРОСКОП ТА ПЕРЕДБАЧЕННЯ", signs]
-        text = "\n".join(part for part in parts if part)
-        if stage == 1 or stage >= 3:
-            text = text.replace(" | ", "|").replace("└ ", "")
-        if stage >= 3:
-            text = text.replace("Іменини сьогодні святкують:", "Іменини:")
-        return text
+    def section(title, body):
+        return f"<b>{title}</b>\n{escape(body, quote=False)}"
 
-    def fits(text):
-        return len(text.encode("utf-16-le")) // 2 <= 1024
+    def render(stage):
+        head = f"📅 {day:%d.%m.%Y}"
+        if days <= 60:
+            head += f" · 🎄 До Нового року: {days} дн."
+        event = min(history.split("; "), key=len) if stage >= 1 else history
+        if stage >= 1 and len(event) > 140:
+            event = event[:140].rsplit(" ", 1)[0].rstrip(".,:") + "…"
+        festive = holidays
+        if stage >= 2:
+            items = re.split(r", (?![^()]*\))(?=[А-ЯІЇЄҐA-Z])", holidays)
+            festive = ", ".join(items[:2])
+        people = names.split(", ")
+        named = ", ".join(people[:8]) + " та інші" if stage >= 3 and len(people) > 8 else names
+        petrol = fuel.block(rows, last, arrows=stage < 5, day=quote_day or day)
+        parts = [section("☀️ ДОБРОГО РАНКУ!", head), section("🎂 Іменини", named),
+                 section("🎉 Свята", festive), section("📜 Цей день в історії", event),
+                 section("💰 Курс валют", rates)]
+        if petrol:
+            title, body = petrol.split("\n", 1)
+            parts.append(section(title, body.replace(" | ", "|") if stage >= 5 else body))
+        parts.append(section("🔮 Гороскоп дня", "Ваш прогноз 👇" if stage >= 4 else
+                             "Дізнайтеся, що чекає на вас сьогодні 👇"))
+        return "\n\n".join(parts)
 
-    original = render(0, history)
-    for stage in range(4):
-        text = render(stage, history)
-        if fits(text):
-            return escape(text, quote=False), stage, len(original)
-    for end in reversed(list(re.finditer(r"\s+", history))):
-        text = render(3, history[:end.start()].rstrip(";,.:") + "…")
-        if fits(text):
-            return escape(text, quote=False), 4, len(original)
-    return escape(original, quote=False), 5, len(original)
+    original = len(transport.plain(render(0)))
+    # The editorial default is one fact and up to two holidays.
+    for stage in range(2, 6):
+        text = render(stage)
+        if len(transport.plain(text).encode("utf-16-le")) // 2 <= 1010:
+            return text, stage, original
+    raise ValueError("Calendar entry needs editorial review before delivery")
 
 
 def audit(rates, rows, last, quote_day):
@@ -153,7 +158,7 @@ def audit(rates, rows, last, quote_day):
     stats = [format_post(d, rates, rows, last, quote_day) for d in days]
     print("366 days | raw >1024:", sum(n > 1024 for _, _, n in stats),
           "max raw:", max(n for _, _, n in stats), "stages:", dict(Counter(s for _, s, _ in stats)),
-          "max final:", max(len(unescape(t)) for t, _, _ in stats))
+          "max final:", max(len(transport.plain(t)) for t, _, _ in stats))
     fuel.TMP.mkdir(exist_ok=True)
     (fuel.TMP / "calendar_lengths.csv").write_text("date;raw;final;stage\n" + "".join(
-        f"{day};{n};{len(unescape(t))};{s}\n" for day, (t, s, n) in zip(days, stats)), "utf8")
+        f"{day};{n};{len(transport.plain(t))};{s}\n" for day, (t, s, n) in zip(days, stats)), "utf8")

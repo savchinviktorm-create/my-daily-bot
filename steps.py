@@ -5,7 +5,9 @@ import os
 import re
 import subprocess
 import random
-from html import escape, unescape
+from html import escape
+import cards
+from course import caption
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -58,7 +60,7 @@ def pair(mode="steps"):
     photo = pairs[number]
     post = photo.with_suffix(".txt")
     print(photo.name, "+", post.name)
-    return post.read_text("utf8").strip(), photo, None, {name: state}
+    return caption(post.read_text("utf8").strip()), photo, None, {name: state}
 
 
 def media(folder, state, once=False):
@@ -124,20 +126,25 @@ def prepare(mode, now, dry):
     changes = {}
     markup = photo = None
     if mode == "advice":
-        text, markup = main.advice_post(next_advice(changes))
+        advice = next_advice(changes)
+        text, markup = main.advice_post(advice)
+        photo = cards.advice_card(advice)
     elif mode == "photo_advice":
         state = changes["photo_advices_state.json"] = read("photo_advices_state.json")
         photo = media("infographics", state, once=True)
         if not photo:
             return None
+        photo = cards.infographic(photo)
         text = ""
     elif mode == "morning":
         state = changes["morning_state.json"] = read("morning_state.json")
         photo = media("morning", state)
         last = read("fuel_last.json")
-        rates, rows = morning.market(now, last, dry)
+        cache = read("fuel_cache.json")
+        rates, rows = morning.market(now, last, dry, cache)
         if rows:
-            changes["fuel_last.json"] = rows
+            changes["fuel_cache.json"] = cache
+            changes["fuel_last.json"] = {k: cache[k] for k in rows}
         text, stage, size = morning.format_post(now, rates, rows, last)
         if dry:
             print("Morning original:", size, "stage:", stage)
@@ -172,7 +179,11 @@ def prepare(mode, now, dry):
 
 def delivery_plan(mode, text, photo, markup):
     if mode != "evening":
-        return transport.plan(text, photo, markup, mode != "steps")
+        actions = transport.plan(text, photo, markup, html=True)
+        if mode == "steps" and len(actions) > 1:
+            # Future exceptional steps: a reply contains only the body.
+            actions[1:] = transport.plan(text.split("\n", 1)[1].strip(), html=True)
+        return actions
     combined = "\n\n".join(text)
     if len(combined) <= (1024 if photo else 4096):
         return transport.plan(combined, photo, html=True)
@@ -199,11 +210,11 @@ def publish(mode, now, dry=False, persist=False, target=None):
         return
     text, photo, markup, changes = item
     actions = delivery_plan(mode, text, photo, markup)
-    print(key, mode, photo, [m for m, _ in actions])
+    print(key, mode, photo.name if photo else None, [m for m, _ in actions])
     if dry:
         for method, data in actions:
             body = data.get("caption", data.get("text", ""))
-            plain = unescape(re.sub("<[^>]+>", "", body)) if data.get("parse_mode") else body
+            plain = transport.plain(body) if data.get("parse_mode") else body
             print(method, "characters:", len(plain), "raw:", len(body))
             print(body)
             if "reply_markup" in data:
@@ -216,7 +227,10 @@ def publish(mode, now, dry=False, persist=False, target=None):
         if current.date() != target.date() or scheduled(current, mode) != mode:
             print("Outside scheduled window", key)
             return
-    record = ledger[key] = {"status": "reserved", "ids": [], "photo": photo.name if photo else None}
+    filename = photo.name if photo else None
+    if mode == "photo_advice":
+        filename = changes["photo_advices_state.json"]["published"][-1]
+    record = ledger[key] = {"status": "reserved", "ids": [], "photo": filename}
     save({"slots.json": ledger}, persist)
     if target is not None and scheduled(datetime.now(KYIV), mode) != mode:
         del ledger[key]
@@ -234,7 +248,7 @@ def publish(mode, now, dry=False, persist=False, target=None):
     if mode in ("morning", "evening", "advice") and os.getenv("VIBER_TOKEN"):
         from main import send_viber
         send_viber("\n\n".join(text) if isinstance(text, list) else text,
-                   photo.relative_to(ROOT) if photo else None)
+                   photo.relative_to(ROOT) if isinstance(photo, Path) else None)
 
 
 def main():

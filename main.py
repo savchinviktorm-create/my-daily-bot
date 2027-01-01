@@ -20,9 +20,7 @@ def get_now():
     return datetime.datetime.now(KIEV_TZ)
 
 def strip_html_for_viber(text):
-    clean_text = re.sub(r'<[^>]+>', '', text)
-    clean_text = clean_text.replace('&nbsp;', ' ').replace('&amp;', '&')
-    return clean_text
+    return http.plain(text)
 
 def split_text_for_viber(text, max_len):
     if len(text) <= max_len:
@@ -394,8 +392,10 @@ def button(label, url):
 
 
 def advice_post(advice):
-    text = (f"🧩 <b>ПРОСТО ПРО СКЛАДНЕ:</b>\n\n{escape(advice)}\n\n"
-            "<i>📌 Тисніть на кнопку нижче, щоб отримати пораду саме для вашої ситуації!</i>")
+    from cards import paragraphs
+    text = ("🧩 <b>ПРОСТО ПРО СКЛАДНЕ:</b>\n\n<blockquote>"
+            + escape(paragraphs(advice)) + "</blockquote>\n\n"
+            "<i>📌 Отримайте пораду для своєї ситуації 👇</i>")
     return text, button("💡 БІЛЬШЕ ПОРАД ТУТ", "https://t.me/lifechaksdaybot/lifechaks")
 
 

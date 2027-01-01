@@ -12,3 +12,4 @@ state/*.lock
 content/photo_advices/
 .env.local
 .pytest_cache/
+tmp_preview/
