@@ -36,8 +36,10 @@
     "photo": null
   },
   "2027-01-01:15:00": {
-    "status": "reserved",
-    "ids": [],
+    "status": "done",
+    "ids": [
+      1634
+    ],
     "photo": "1.jpg"
   }
 }
