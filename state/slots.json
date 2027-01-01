@@ -21,9 +21,10 @@
     "photo": "3.jpg"
   },
   "2027-01-01:11:11": {
-    "status": "reserved",
+    "status": "done",
     "ids": [
-      1631
+      1631,
+      1632
     ],
     "photo": "step_001.jpg"
   }
