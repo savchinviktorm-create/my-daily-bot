@@ -78,8 +78,10 @@
     "photo": "advice.png"
   },
   "2027-01-02:15:00": {
-    "status": "reserved",
-    "ids": [],
+    "status": "done",
+    "ids": [
+      1640
+    ],
     "photo": "2.jpg"
   }
 }
