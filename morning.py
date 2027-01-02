@@ -128,16 +128,15 @@ def format_post(day, rates, rows, last, quote_day=None):
         festive = holidays
         if stage >= 2:
             items = re.split(r", (?![^()]*\))(?=[А-ЯІЇЄҐA-Z])", holidays)
-            festive = ", ".join(items[:2])
+            festive = ", ".join(items[:1 if stage >= 5 else 2])
         people = names.split(", ")
         named = ", ".join(people[:8]) + " та інші" if stage >= 3 and len(people) > 8 else names
-        petrol = fuel.block(rows, last, arrows=stage < 5, day=quote_day or day)
+        petrol = fuel.block(rows, day=quote_day or day)
         parts = [section("☀️ ДОБРОГО РАНКУ!", head), section("🎂 Іменини", named),
                  section("🎉 Свята", festive), section("📜 Цей день в історії", event),
                  section("💰 Курс валют", rates)]
         if petrol:
-            title, body = petrol.split("\n", 1)
-            parts.append(section(title, body.replace(" | ", "|") if stage >= 5 else body))
+            parts.append(petrol)
         parts.append(section("🔮 Гороскоп дня", "Ваш прогноз 👇" if stage >= 4 else
                              "Дізнайтеся, що чекає на вас сьогодні 👇"))
         return "\n\n".join(parts)

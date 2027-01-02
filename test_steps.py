@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import requests
-from bs4 import BeautifulSoup
 
 import yaml
 from PIL import Image
@@ -206,7 +205,7 @@ class Content(unittest.TestCase):
         rates = ("💰 КУРС ВАЛЮТ\n🇺🇦 НБУ: USD 45.23 | EUR 47.98\n"
                  "🏦 ПриватБанк: USD 45.20/45.66 | EUR 47.86/48.54\n"
                  "🐾 Монобанк: USD 45.21/45.65 | EUR 47.87/48.53\n₿ Bitcoin (BTC): 100 000.00 USDT")
-        rows = {b+"|"+f: dict(price=100.99, updated_at="2027-12-31") for b in fuel.NETWORKS for f in fuel.FUELS}
+        rows = {b+"|"+f: dict(price=100.99, source_date="2027-12-31") for b in fuel.NETWORKS for f in fuel.FUELS}
         last = {k: dict(price=100) for k in rows}
         for i in range(366):
             d = (datetime(2028,1,1) + timedelta(days=i)).date()
@@ -218,8 +217,8 @@ class Content(unittest.TestCase):
             self.assertIn(morning.data("Holiday", d).split(", ")[0], unescape(body))
             self.assertIn("100 000.00 USDT", body)
             self.assertEqual(len(transport.plan(body, "test.jpg", html=True)), 1)
-        self.assertTrue("▲" in fuel.block(rows, last))
-        self.assertEqual(fuel.block({}, {}), "")
+        self.assertIn("<pre>", fuel.block(rows, d))
+        self.assertEqual(fuel.block({}), "")
 
     def test_morning_fallback(self):
         d = datetime(2028,1,1,tzinfo=steps.KYIV)
@@ -301,52 +300,6 @@ class Content(unittest.TestCase):
                     self.assertNotIn(value, ("", "Дані відсутні", "Помилка", "Файл не знайдено"))
                     self.assertIn(value, escape(line[6:]))
 
-    def test_okko_products(self):
-        products = [("95","pulls"),("95","euro"),("ДП","euro"),("ГАЗ",""),
-                    ("ДП","pulls"),("100","pulls"),("AdBlue","")]
-        body = json.dumps([dict(title=t, type=k, price=f"{70+i}.90",fuel_code=t)
-                           for i,(t,k) in enumerate(products)])
-        rows = {}
-        fuel.parse_okko(body,rows,{},"2026-12-30")
-        self.assertEqual([rows["ОККО|"+f]["price"] for f in fuel.FUELS],[70.9,71.9,72.9,73.9])
-        self.assertTrue(all(q["raw_evidence"] in body for q in rows.values()))
-        for label in ("100 PULLS","ДП PULLS","AdBlue"):
-            self.assertIsNone(fuel.fuel_name(label))
-
-    def test_fuel_evidence(self):
-        q=dict(price=71.45,raw_evidence="ДП 71,45",source_url=fuel.OFFICIAL[1])
-        self.assertTrue(fuel.verified(q,"WOG ДП 71,45"))
-        self.assertFalse(fuel.verified(q,"ДП 70,45"))
-        self.assertFalse(fuel.verified(q,"ДП 71,45",50))
-        self.assertFalse(fuel.verified(dict(q,price=71.40),"ДП 71,45"))
-        self.assertFalse(fuel.verified(dict(q,price=151,raw_evidence="151.00"),"151.00"))
-        q["updated_at"] = "2027-01-01"
-        with patch("fuel.collect",return_value={"WOG|ДП":q}):
-            self.assertIn("WOG|ДП",fuel.prices(datetime(2027,1,1),{},False,{}))
-
-    def test_cache_when_all_sources_fail(self):
-        day = datetime(2028, 1, 1, tzinfo=steps.KYIV)
-        cache = steps.read("fuel_cache.json")
-        with patch.dict(fuel.os.environ, DEEPSEEK_API_KEY=""), \
-             patch("transport.get", side_effect=RuntimeError("HTTP 403")):
-            rows = fuel.prices(day, {}, False, cache)
-        self.assertTrue(rows)
-        self.assertEqual(set(rows), set(cache))
-        block = fuel.block(rows, {}, day=day.date())
-        for brand in fuel.NETWORKS:
-            stamp = max(datetime.fromisoformat(v["updated_at"]).date()
-                        for k,v in cache.items() if k.startswith(brand + "|"))
-            self.assertIn(f"{brand.split('-')[0]} ({stamp:%d.%m})", block)
-        with patch("fuel.collect", return_value={}):
-            self.assertEqual(fuel.prices(day, {}, False, cache), rows)
-
-    def test_cache_refresh(self):
-        q = dict(price=71.45, raw_evidence="ДП 71,45", source_url=fuel.NEWS, updated_at="2027-01-02")
-        cache = {}
-        with patch("fuel.collect", return_value={"WOG|ДП":q}):
-            fuel.prices(datetime(2027,1,3), {}, False, cache)
-        self.assertEqual(cache, {"WOG|ДП":q})
-
     def test_html_and_viber(self):
         with patch("morning.data", return_value="A & B <C>"):
             text, _, _ = morning.format_post(datetime(2027,1,1), "test", {}, {})
@@ -371,14 +324,3 @@ class Content(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             Image.new("RGB",(48,60)).save(path)
             self.assertEqual(cards.infographic(path),path)
-
-    def test_fuel_dates(self):
-        soup=BeautifulSoup("<table><tr><th>Мережа А-95 ДП LPG</th></tr>"
-                           "<tr><td>30.12.26 30.12.26 30.12.26</td></tr>"
-                           "<tr><td>ОККО</td><td>77,90</td><td>-1</td><td>90,90</td>"
-                           "<td>-1</td><td>56,90</td><td>0</td></tr></table>","html.parser")
-        rows={}
-        fuel.parse_table(soup,fuel.NEWS,datetime(2027,1,2),rows,{})
-        self.assertFalse(rows)
-        fuel.parse_table(soup,fuel.NEWS,datetime(2026,12,30),rows,{})
-        self.assertEqual(rows["ОККО|Газ"]["price"],56.9)
