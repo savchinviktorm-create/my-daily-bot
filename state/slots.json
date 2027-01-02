@@ -57,8 +57,10 @@
     "photo": "Gemini_Generated_Image_cdfq0kcdfq0kcdfq.jpg"
   },
   "2027-01-02:08:08": {
-    "status": "reserved",
-    "ids": [],
+    "status": "done",
+    "ids": [
+      1637
+    ],
     "photo": "4.jpg"
   }
 }
