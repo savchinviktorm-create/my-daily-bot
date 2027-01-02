@@ -76,5 +76,10 @@
       1639
     ],
     "photo": "advice.png"
+  },
+  "2027-01-02:15:00": {
+    "status": "reserved",
+    "ids": [],
+    "photo": "2.jpg"
   }
 }
